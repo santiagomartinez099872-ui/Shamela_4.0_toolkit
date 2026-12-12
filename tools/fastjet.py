@@ -700,27 +700,31 @@ class FastVolumeReader(_JetBase):
         super().__init__(path, decode_cp1256=decode_cp1256)
         self.cache_path = cache_path
         self._file = open(path, "rb")
-        self._size = os.path.getsize(path)
-        hdr = self._file.read(32)
-        if len(hdr) < 32 or hdr[:4] != b"\x00\x01\x00\x00":
+        try:
+            self._size = os.path.getsize(path)
+            hdr = self._file.read(32)
+            if len(hdr) < 32 or hdr[:4] != b"\x00\x01\x00\x00":
+                raise ValueError(f"Invalid Access header in {path}")
+            jet_ver = _U32.unpack_from(hdr, 0x14)[0]
+            if jet_ver in (1, 2, 3):
+                self.version = 4 if jet_ver == 1 else (5 if jet_ver == 2 else 2010)
+                self.page_size = 4096
+            else:
+                self.version = 3
+                self.page_size = 2048
+            self._page_cache = {}
+            self._lock = threading.RLock()
+            self._defs = self._tdef_pages
+            if not self._load_cache():
+                self._scan_chunks()
+                self._save_cache()
+            self._defs = self._tdef_pages
+            self.catalog = self._parse_catalog()
+            self._cat_lower = {k.lower(): k for k in self.catalog}
+
+        except BaseException:
             self._file.close()
-            raise ValueError(f"Invalid Access header in {path}")
-        jet_ver = _U32.unpack_from(hdr, 0x14)[0]
-        if jet_ver in (1, 2, 3):
-            self.version = 4 if jet_ver == 1 else (5 if jet_ver == 2 else 2010)
-            self.page_size = 4096
-        else:
-            self.version = 3
-            self.page_size = 2048
-        self._page_cache = {}
-        self._lock = threading.RLock()
-        self._defs = self._tdef_pages
-        if not self._load_cache():
-            self._scan_chunks()
-            self._save_cache()
-        self._defs = self._tdef_pages
-        self.catalog = self._parse_catalog()
-        self._cat_lower = {k.lower(): k for k in self.catalog}
+            raise
 
     def _cache_key(self):
         try:

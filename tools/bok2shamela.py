@@ -3075,7 +3075,7 @@ def find_existing_books(cache, title, author=None, edition=None, threshold=0.9):
             ratio = difflib.SequenceMatcher(None, key, k).ratio()
         short, long_ = (key, k) if len(key) <= len(k) else (k, key)
         same_work = False
-        if ratio is not None and ratio >= threshold:
+        if ratio is not None and ratio >= threshold and authors_compatible:
             same_work = True
         elif long_.startswith(short) and (len(long_) == len(short)
                                           or long_[len(short)] == " "):
@@ -3353,7 +3353,7 @@ class OldLibrary:
                         size = 0
                     if size >= self.CONTAINER_BYTES:
                         volumes[full] = size
-                    elif stem.isdigit():
+                    if stem.isdigit():
                         files[int(stem)] = full
 
             if os.path.isdir(self.books_dir):
@@ -3387,6 +3387,11 @@ class OldLibrary:
                         for bkid in vr.book_ids():
                             self._containers[int(bkid)] = vpath
                             files[int(bkid)] = vpath
+            # An indexed multi-book file is not necessarily the book named by its stem.
+            volume_paths = {os.path.abspath(p) for p in self._containers.values()}
+            files = {bid: path for bid, path in files.items()
+                     if os.path.abspath(path) not in volume_paths or bid in self._containers}
+            files.update(self._containers)
             self._files = files
         return self._files
 
@@ -3867,6 +3872,22 @@ def parse_id_spec(spec):
     return out
 
 
+def select_requested_old_rows(rows, spec):
+    """Reject a partial selection before any import writes can occur.
+
+    The scan and import run in separate processes, so a source file or catalogue
+    row can disappear between them. Never silently omit a requested ID.
+    """
+    want = parse_id_spec(spec)
+    found = {int(row["bkid"]) for row in rows}
+    missing = sorted(want - found)
+    if missing:
+        ids = ", ".join(map(str, missing))
+        raise ValueError(f"selected old-library book IDs were not found with source text: {ids}. "
+                         "No books were imported; rescan the old library and check its files.")
+    return [row for row in rows if int(row["bkid"]) in want]
+
+
 def cmd_oldscan(args):
     """Show what an old Shamela folder holds and how it would map."""
     root = find_old_root(args.old)
@@ -3954,10 +3975,11 @@ def cmd_oldimport(args):
             rows += [{"bkid": b, "cat": 0, "bkord": 0,
                       "bk": _as_access(f"كتاب {b}")} for b in orphans]
     if args.bkid:
-        want = parse_id_spec(args.bkid)
-        rows = [r for r in rows if int(r["bkid"]) in want]
-        if not rows:
-            sys.exit(f"error: none of the ids in --bkid {args.bkid} are present")
+        try:
+            rows = select_requested_old_rows(rows, args.bkid)
+        except ValueError as exc:
+            lib.close_volumes()
+            sys.exit(f"error: {exc}")
     rows.sort(key=lambda r: (_int_or_zero(r.get("cat")), _int_or_zero(r.get("bkord")),
                              int(r["bkid"])))
 
@@ -4027,6 +4049,8 @@ def cmd_oldimport(args):
             if not book.pages:
                 print(f"[{n}/{len(rows)}] bkid {bkid}: SKIPPED — no pages  — {title}")
                 fail += 1
+                if args.stop_on_error:
+                    break
                 continue
             author_name = book.author or (old_authors.get(_int_or_zero(row.get("authno"))) or {}).get("name") or ""
             edition = edition_from_title(book.name) | edition_from_betaka(book.betaka)
@@ -4180,6 +4204,8 @@ def cmd_oldimport(args):
                     print(f"[{n}/{len(rows)}] bkid {bkid}: SKIPPED — no pages  — {title}", flush=True)
                     state["failed"][str(bkid)] = "no pages"
                     fail += 1
+                    if args.stop_on_error:
+                        break
                     continue
 
                 author_name = book.author

@@ -834,7 +834,13 @@ def fast_read_old_book(lib, row, path, BokBookCls, renumber_fn, normalize_fn,
 
     if size >= 100 * 1024 * 1024:
         is_volume = True
-    if is_volume and volume_reader_fn is not None:
+    if is_volume and size < 100 * 1024 * 1024 and os.path.isfile(path):
+        # Many small b<id> databases may each contain just one book. Keeping
+        # their readers in the shared volume cache would exhaust file handles
+        # during a large import; keep only genuinely large volumes cached.
+        db = fastjet.FastVolumeReader(path, decode_cp1256=False)
+        close_after = True
+    elif is_volume and volume_reader_fn is not None:
         db = volume_reader_fn(path)
         close_after = False
     elif not os.path.isfile(path):

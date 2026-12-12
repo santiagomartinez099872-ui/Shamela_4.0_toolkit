@@ -214,8 +214,8 @@ def main(argv):
                 _virtual_entries(index)
         repaired = olddb.patch_access_parser()
     except Exception as exc:                                      # noqa: BLE001
-        sys.stderr.write(f"the Access repair could not be applied: {exc}\n")
-        repaired = False
+        sys.stderr.write(f"old-library discovery or Access repair failed: {exc}\n")
+        return 1
     if not repaired:
         try:
             import fastjet  # noqa: F401

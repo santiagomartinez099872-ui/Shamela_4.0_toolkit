@@ -86,8 +86,16 @@ authors: 1 books already have their author in master.db, 3 need a new author row
 
 A fresh `shamela3.64` install has only the ~20 sample books — the rest of the
 catalogue is downloaded by the old program from the website. `oldimport` only
-imports books whose text file is actually on disk; `--missing` in `oldscan`
-lists the ones that are not.
+imports books whose text can be located on disk; `--missing` in `oldscan`
+lists catalogue entries whose text was not found. This is not proof that a book is
+empty. The scan inspects Access database catalogues, including small multi-book
+volumes in `Books/Archive`, instead of identifying volumes by size. The first
+scan after updating may take longer; its index is cached for later runs. If a
+database cannot be inspected, discovery reports an error instead of silently
+caching incomplete results. Keep a backup and test a few titles before a large
+import, especially if an older scan marked them missing. When using `--bkid`, every selected ID must still exist in the catalogue and have a
+source file at import time. If any do not, the import stops before writing and lists
+the missing IDs; rescan and check the old library before retrying.
 
 ---
 
