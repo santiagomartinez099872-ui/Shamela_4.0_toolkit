@@ -227,8 +227,10 @@ class FastDupIndex:
                     sm_fast = difflib.SequenceMatcher(None, "", key, autojunk=False)
                     sm_exact = difflib.SequenceMatcher(None, key, "")
                     for idx in cands:
-                        bid, _name, _aname, k, _their = cache[idx]
+                        bid, _name, _aname, k, their = cache[idx]
                         if bid in removed or k == key:
+                            continue
+                        if akey and their and akey != their and akey not in their and their not in akey:
                             continue
                         sm_fast.set_seq1(k)
                         if sm_fast.quick_ratio() >= threshold:

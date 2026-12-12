@@ -120,27 +120,23 @@ def live_state(B, master=None, app_home=None, root=None, text_ids=None):
         live, stale = dict(books), []
     return live, dict(failed), path, stale
 
-CONTAINER_BYTES = 100 * 1024 * 1024     # no single old Shamela book is this big
+CONTAINER_BYTES = 100 * 1024 * 1024     # threshold for using the streaming Access reader
 _CONTAINERS = {}                        # {bkid: volume path}, filled by volume_index()
 _VOLUME_READERS = {}                    # {path: oldvol.VolumeReader}, opened once, kept
-_VOLUME_INDEX = None                    # {bkid: volume path} for this machine, built once
+_VOLUME_INDEX = None                    # {bkid: volume path}
+_VOLUME_ROOT = None                     # root associated with the in-process index
 
 
 def find_volumes(books_root):
-    """Files under Books/ (and Archive/) that are too big to be one old book: the library's volumes.
+    """Find Access files to inspect for b<id> tables, regardless of file size.
 
-    A 1440 library keeps whole shelves in files of ~650 MB (1.mdb, 2.mdb, … inside Books/1,
-    Books/2, … and sometimes Archive/2.mdb, …). Four of them read row by row is 2.5 GB of
-    memory — that is what made the scan look stuck — so they are recognised by SIZE and
-    indexed by page headers in ~0.25 s each.
+    A shelf volume can be smaller than an individual book. File size alone cannot
+    tell these layouts apart. The streaming reader inspects their actual catalogues.
     """
     volumes = {}
 
     def _scan_dir(folder):
-        try:
-            entries = sorted(os.listdir(folder))
-        except OSError:
-            return
+        entries = sorted(os.listdir(folder))
         for name in entries:
             _stem, ext = os.path.splitext(name)
             if ext.lower() not in (".mdb", ".accdb"):
@@ -148,32 +144,22 @@ def find_volumes(books_root):
             full = os.path.join(folder, name)
             if not os.path.isfile(full):
                 continue
-            try:
-                size = os.path.getsize(full)
-            except OSError:
-                continue
-            if size >= CONTAINER_BYTES:
-                volumes[full] = size
+            size = os.path.getsize(full)
+            volumes[full] = size
 
-    try:
-        for sub in sorted(os.listdir(books_root)):
-            folder = os.path.join(books_root, sub)
-            if os.path.isdir(folder):
-                _scan_dir(folder)
-        _scan_dir(books_root)
-    except OSError:
-        pass
+    for sub in sorted(os.listdir(books_root)):
+        folder = os.path.join(books_root, sub)
+        if os.path.isdir(folder):
+            _scan_dir(folder)
+    _scan_dir(books_root)
 
     archive_dir = os.path.join(os.path.dirname(os.path.abspath(books_root)), "Archive")
     if os.path.isdir(archive_dir):
         _scan_dir(archive_dir)
-        try:
-            for sub in sorted(os.listdir(archive_dir)):
-                folder = os.path.join(archive_dir, sub)
-                if os.path.isdir(folder):
-                    _scan_dir(folder)
-        except OSError:
-            pass
+        for sub in sorted(os.listdir(archive_dir)):
+            folder = os.path.join(archive_dir, sub)
+            if os.path.isdir(folder):
+                _scan_dir(folder)
 
     return volumes
 
@@ -228,7 +214,7 @@ def _load_volume_cache(books_root, signature):
             data = json.load(fh)
     except Exception:                                             # noqa: BLE001
         return None
-    if not isinstance(data, dict) or data.get("signature") != signature:
+    if not isinstance(data, dict) or data.get("version") != 2 or data.get("signature") != signature:
         return None
     index = data.get("index")
     if not isinstance(index, dict):
@@ -247,7 +233,7 @@ def _save_volume_cache(books_root, signature, index):
         return
     try:
         with open(_volume_cache_path(books_root), "w", encoding="utf-8") as fh:
-            json.dump({"signature": signature,
+            json.dump({"version": 2, "signature": signature,
                        "index": {str(k): v for k, v in index.items()}}, fh)
     except Exception:                                             # noqa: BLE001
         pass
@@ -260,16 +246,16 @@ def volume_index(books_root, debug=False):
     volume costs about 30 MB of memory instead of the 3 GB it used to ask for. The result is
     kept in the temp folder, so importing 3 000 books does not index the volumes 3 000 times.
     """
-    global _VOLUME_INDEX
-    if _VOLUME_INDEX is not None and not debug:
+    global _VOLUME_INDEX, _VOLUME_ROOT
+    root = os.path.abspath(books_root)
+    if _VOLUME_INDEX is not None and _VOLUME_ROOT == root and not debug:
         return _VOLUME_INDEX
+    if _VOLUME_ROOT != root:
+        _CONTAINERS.clear()
+        _VOLUME_INDEX = None
+        _VOLUME_ROOT = root
     index = {}
-    try:
-        volumes = find_volumes(books_root)
-    except Exception as exc:                                      # noqa: BLE001
-        if debug:
-            print(f"note: the Books/ folder could not be measured: {exc}")
-        volumes = {}
+    volumes = find_volumes(books_root)
     signature = _volume_signature(volumes)
     cached = None if debug else _load_volume_cache(books_root, signature)
     if cached is not None:
@@ -295,10 +281,18 @@ def volume_index(books_root, debug=False):
     def read_one(item):
         path, size = item
         name = os.path.basename(path)
+        # Discovery readers are short-lived: caching one per file here exhausts
+        # file descriptors on libraries with thousands of standalone books.
+        import oldvol
+        reader = None
         try:
-            return path, size, name, list(volume_reader(path).book_ids()), None
+            reader = oldvol.VolumeReader(path)
+            return path, size, name, list(reader.book_ids()), None
         except Exception as exc:                                  # noqa: BLE001
             return path, size, name, None, f"{type(exc).__name__}: {exc}"
+        finally:
+            if reader is not None:
+                reader.close()
 
     if workers == 1:
         results = []
@@ -307,27 +301,24 @@ def volume_index(books_root, debug=False):
                   f"({item[1] // (1024 * 1024)} MB) …", flush=True)
             results.append(read_one(item))
     else:
-        print(f"note: {len(order)} volume file(s) read {workers} at a time", flush=True)
+        print(f"note: {len(order)} database file(s) inspected {workers} at a time", flush=True)
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(read_one, order))
 
+    errors = []
     for path, size, name, ids, error in results:
         if error is not None:
-            print(f"note: {name} ({size // (1024 * 1024)} MB) could not be indexed: {error}")
+            errors.append(f"{path}: {error}")
             continue
         for bkid in ids:
             index.setdefault(bkid, path)
-        # its page map is on disk now; the open file and its memory are not needed any more
-        stale = _VOLUME_READERS.pop(path, None)
-        if stale is not None:
-            try:
-                stale.close()
-            except Exception:                                     # noqa: BLE001
-                pass
         if debug:
             print(f"note: volume {name} ({size // (1024 * 1024)} MB) holds {len(ids)} book(s)"
                   + (f", ids {ids[0]}–{ids[-1]}" if ids else ""))
+    if errors:
+        raise RuntimeError("Could not inspect all old-library database files; "
+                           "the scan would be incomplete: " + "; ".join(errors[:10]))
     if _VOLUME_INDEX is None:
         _VOLUME_INDEX = index
     _CONTAINERS.update(index)
@@ -1119,20 +1110,17 @@ def scan(B, old, app_home, limit=0, text_ids_path=None):
         root_books = getattr(lib, "books_dir", None) or os.path.join(root, "Books")
         index = volume_index(root_books)
     except Exception as exc:                                      # noqa: BLE001
-        print(f"note: the volume files could not be indexed: {type(exc).__name__}: {exc}")
-        index = {}
+        raise RuntimeError(f"old-library text discovery failed: {exc}") from exc
     if index:
-        stems = set()
-        for volume_path in set(index.values()):
-            stem = os.path.splitext(os.path.basename(volume_path))[0]
-            if stem.isdigit():
-                stems.add(int(stem))
-        inside = [bkid for bkid in index]
-        dropped = [bkid for bkid in present if bkid in stems and bkid not in index]
+        volume_paths = {os.path.abspath(path) for path in index.values()}
+        inside = list(index)
+        # A volume filename is not itself evidence that a same-numbered book exists.
+        dropped = [bkid for bkid, path in present.items()
+                   if os.path.abspath(path) in volume_paths and bkid not in index]
         present = {bkid: path for bkid, path in present.items()
-                   if bkid not in stems or bkid in index}
+                   if os.path.abspath(path) not in volume_paths or bkid in index}
         for bkid, path in index.items():
-            present.setdefault(bkid, path)
+            present[bkid] = path
         print(f"note: {len(set(index.values()))} volume file(s) hold {len(inside)} book(s) — "
               f"indexed in a moment and imported book by book, one at a time")
         if dropped:
